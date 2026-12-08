@@ -1,7 +1,9 @@
 import os
 import sys
+from datetime import timedelta
 
 import pytest
+import jwt
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -9,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
 from database import Base, get_db  # noqa: E402
+import models  # noqa: E402
 from main import app  # noqa: E402
 
 TEST_DB_URL = "sqlite:///./test_vulntracker.db"
@@ -89,6 +92,12 @@ def test_login_wrong_password():
     assert resp.status_code == 401
 
 
+def test_unsecured_jwt_algorithm_is_rejected():
+    token = jwt.encode({"sub": "alice"}, key="", algorithm="none")
+    response = client.get("/scans", headers=auth_headers(token))
+    assert response.status_code == 401
+
+
 def test_create_scan():
     token = register_and_login()
     resp = client.post("/scans", json={
@@ -123,6 +132,103 @@ def test_search_scans():
     }, headers=auth_headers(token))
     resp = client.get("/scans/search?q=SQL", headers=auth_headers(token))
     assert resp.status_code == 200
+    assert resp.json()["count"] == 1
+
+
+def test_search_scans_is_parameterized_and_owner_scoped():
+    alice = register_and_login()
+    bob = register_and_login("bob", "bob@example.com")
+    for token, title in ((alice, "Alice finding"), (bob, "Bob finding")):
+        client.post(
+            "/scans",
+            json={"title": title, "affected_component": "test"},
+            headers=auth_headers(token),
+        )
+
+    resp = client.get("/scans/search?q=%27%20OR%201%3D1--", headers=auth_headers(alice))
+    assert resp.status_code == 200
+    assert resp.json()["count"] == 0
+
+    resp = client.get("/scans/search?q=finding", headers=auth_headers(alice))
+    assert [item["title"] for item in resp.json()["results"]] == ["Alice finding"]
+
+
+def test_users_cannot_read_each_others_scans():
+    owner = register_and_login()
+    other_user = register_and_login("bob", "bob@example.com")
+    scan_id = client.post(
+        "/scans",
+        json={"title": "Private finding", "affected_component": "test"},
+        headers=auth_headers(owner),
+    ).json()["id"]
+
+    resp = client.get(f"/scans/{scan_id}", headers=auth_headers(other_user))
+    assert resp.status_code == 404
+
+
+def test_share_link_without_password_and_expires_after_24_hours():
+    token = register_and_login()
+    scan_id = client.post(
+        "/scans",
+        json={"title": "Shared finding", "affected_component": "test"},
+        headers=auth_headers(token),
+    ).json()["id"]
+    response = client.post(f"/scans/{scan_id}/share", headers=auth_headers(token))
+    assert response.status_code == 201
+    url = response.json()["share_url"]
+    share_token = url.rsplit("/", 1)[1]
+
+    response = client.get(f"/share/{share_token}")
+    assert response.status_code == 200
+    assert response.json()["title"] == "Shared finding"
+
+    db = TestingSessionLocal()
+    try:
+        link = db.query(models.ShareLink).first()
+        assert link.expires_at - link.created_at == timedelta(hours=24)
+        link.expires_at = link.created_at
+        db.commit()
+    finally:
+        db.close()
+    assert client.get(f"/share/{share_token}").status_code == 404
+
+
+def test_password_protected_share_link():
+    token = register_and_login()
+    scan_id = client.post(
+        "/scans",
+        json={"title": "Protected finding", "affected_component": "test"},
+        headers=auth_headers(token),
+    ).json()["id"]
+    response = client.post(
+        f"/scans/{scan_id}/share",
+        json={"password": "a-strong-share-password"},
+        headers=auth_headers(token),
+    )
+    assert response.status_code == 201
+    share_token = response.json()["share_url"].rsplit("/", 1)[1]
+
+    assert client.get(f"/share/{share_token}").status_code == 401
+    assert client.get(f"/share/{share_token}?password=incorrect-password").status_code == 401
+    response = client.get(f"/share/{share_token}?password=a-strong-share-password")
+    assert response.status_code == 200
+    assert response.json()["title"] == "Protected finding"
+
+
+def test_cannot_share_another_users_scan():
+    owner = register_and_login()
+    other_user = register_and_login("bob", "bob@example.com")
+    scan_id = client.post(
+        "/scans",
+        json={"title": "Private finding", "affected_component": "test"},
+        headers=auth_headers(owner),
+    ).json()["id"]
+
+    response = client.post(
+        f"/scans/{scan_id}/share",
+        headers=auth_headers(other_user),
+    )
+    assert response.status_code == 404
 
 
 def test_update_scan_status():
